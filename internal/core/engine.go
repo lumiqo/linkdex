@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Options configure a run.
@@ -16,6 +17,21 @@ type Options struct {
 	Depth  int
 	DryRun bool
 	Out    io.Writer
+	// Members, when set, replace the search below Root: each member directory
+	// is searched (to Depth below itself) for packages. State and go.work
+	// stay in Root. Members and Targets are absolute, symlink-free paths.
+	Members []string
+	// Targets are the directories that may be modified: only packages inside
+	// them are linked as consumers and, for install, they are the directories
+	// installed into. Everything discovered can still serve as a provider.
+	// Empty means every discovered package.
+	Targets []string
+	// Timeout bounds the install phase (0 = unlimited).
+	Timeout time.Duration
+	// RequireTracked only trusts Git-tracked installer inputs.
+	RequireTracked bool
+	// Porcelain prints install results as "install<TAB>path<TAB>result".
+	Porcelain bool
 }
 
 // Engine ties adapters and options together.
@@ -49,18 +65,54 @@ func (e *Engine) adapter(lang string) Adapter {
 	return nil
 }
 
-// Discover walks the root up to Depth and builds the plan.
+// Discover walks the root (or the members) up to Depth and builds the plan.
 func (e *Engine) Discover() (*Plan, error) {
 	root := e.Opts.Root
 	p := &Plan{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	bases := e.Opts.Members
+	if len(bases) == 0 {
+		bases = []string{root}
+	}
+	seen := map[string]bool{}
+	for _, base := range bases {
+		if err := e.walk(p, base, seen); err != nil {
+			return nil, err
+		}
+	}
+	sort.SliceStable(p.Packages, func(i, j int) bool {
+		a, b := p.Packages[i], p.Packages[j]
+		if a.Lang != b.Lang {
+			return a.Lang < b.Lang
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return a.Dir < b.Dir
+	})
+	e.match(p)
+	e.restrict(p)
+	byLang := map[string][]Link{}
+	for _, l := range p.Links {
+		byLang[l.Consumer.Lang] = append(byLang[l.Consumer.Lang], l)
+	}
+	for _, a := range e.Adapters {
+		acts, skips := a.Plan(root, byLang[a.Lang()])
+		p.Actions = append(p.Actions, acts...)
+		p.Skips = append(p.Skips, skips...)
+	}
+	return p, nil
+}
+
+func (e *Engine) walk(p *Plan, base string, seen map[string]bool) error {
+	root := e.Opts.Root
+	return filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if !d.IsDir() {
 			return nil
 		}
-		rel, _ := filepath.Rel(root, path)
+		rel, _ := filepath.Rel(base, path)
 		depth := 0
 		if rel != "." {
 			depth = strings.Count(rel, string(filepath.Separator)) + 1
@@ -72,6 +124,10 @@ func (e *Engine) Discover() (*Plan, error) {
 		if depth > e.Opts.Depth {
 			return filepath.SkipDir
 		}
+		if seen[path] { // reached through another member: already detected
+			return nil
+		}
+		seen[path] = true
 		entries, err := os.ReadDir(path)
 		if err != nil {
 			return nil
@@ -92,30 +148,43 @@ func (e *Engine) Discover() (*Plan, error) {
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
+}
+
+// inTargets reports whether dir is inside a modification target.
+func (e *Engine) inTargets(dir string) bool {
+	if len(e.Opts.Targets) == 0 {
+		return true
 	}
-	sort.SliceStable(p.Packages, func(i, j int) bool {
-		a, b := p.Packages[i], p.Packages[j]
-		if a.Lang != b.Lang {
-			return a.Lang < b.Lang
+	for _, t := range e.Opts.Targets {
+		if r, err := filepath.Rel(t, dir); err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+			return true
 		}
-		if a.Name != b.Name {
-			return a.Name < b.Name
-		}
-		return a.Dir < b.Dir
-	})
-	e.match(p)
-	byLang := map[string][]Link{}
+	}
+	return false
+}
+
+// restrict drops everything whose consumer lies outside the targets.
+func (e *Engine) restrict(p *Plan) {
+	if len(e.Opts.Targets) == 0 {
+		return
+	}
+	links := p.Links[:0]
 	for _, l := range p.Links {
-		byLang[l.Consumer.Lang] = append(byLang[l.Consumer.Lang], l)
+		if e.inTargets(l.Consumer.Dir) {
+			links = append(links, l)
+		}
 	}
-	for _, a := range e.Adapters {
-		acts, skips := a.Plan(root, byLang[a.Lang()])
-		p.Actions = append(p.Actions, acts...)
-		p.Skips = append(p.Skips, skips...)
+	p.Links = links
+	keep := func(in []Issue) []Issue {
+		var out []Issue
+		for _, i := range in {
+			if e.inTargets(i.Consumer.Dir) {
+				out = append(out, i)
+			}
+		}
+		return out
 	}
-	return p, nil
+	p.Ambiguous, p.Incompatible = keep(p.Ambiguous), keep(p.Incompatible)
 }
 
 func (e *Engine) match(p *Plan) {

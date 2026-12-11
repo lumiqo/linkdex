@@ -9,12 +9,83 @@ linkdex scan    [--root DIR] [--depth N]            # discover packages, matches
 linkdex apply   [--root DIR] [--depth N] [-n]       # create the links (repeatable)
 linkdex status  [--root DIR] [--depth N]            # linked / drifted / pending
 linkdex restore [--root DIR] [--depth N] [-n]       # undo everything recorded
+linkdex install [--root DIR] [--target DIR]...      # lockfile-based dependency install
+linkdex sync    [--root DIR] [--target DIR]...      # install, then apply
 ```
 
 `--root` defaults to the current directory, `--depth` (default 3) is how many
 directory levels below the root are searched, `-n/--dry-run` shows the plan and changes nothing.
 
+Further options (all commands): `--member DIR` (repeatable), `--target DIR` (repeatable),
+`--skip-lang LANG` (repeatable or comma list), and for install/sync `--timeout D`,
+`--require-tracked`, `--porcelain`. See [Installing dependencies](#installing-dependencies-install-and-sync)
+and [Workspace members and targets](#workspace-members-and-targets).
+
 Build: `go build -o linkdex ./cmd/linkdex` · Test: `go test ./...`
+
+## Installing dependencies (`install` and `sync`)
+
+`linkdex install` runs the frozen, lockfile-based install of each target directory;
+`linkdex sync` is `install` followed by `apply`. Run **`sync` whenever packages were (re)installed**:
+`npm ci`, `uv sync` and friends delete or replace links, and `apply` puts them back (the fresh
+install becomes the new backup, so `restore` still returns to the installed state). Repeating `sync`
+is safe; nothing is cached or made incremental, every run installs again.
+
+Per directory the manifest/lockfile in the **directory root** decide (nested lockfiles are ignored):
+
+| Lockfile | Command |
+|---|---|
+| `pnpm-lock.yaml` | `pnpm install --frozen-lockfile` |
+| `package-lock.json`, `npm-shrinkwrap.json` | `npm ci` |
+| `yarn.lock` | `yarn install --immutable` (Yarn Classic: `--frozen-lockfile`; generation read from the lockfile) |
+| `bun.lock`, `bun.lockb` | `bun install --frozen-lockfile` |
+| `uv.lock` (+ `pyproject.toml`) | `uv sync --locked` |
+
+Node.js and uv are independent: a failure of one does not stop the other. Rules:
+
+* Several Node.js lockfiles in one root are a conflict; Node.js is skipped.
+* `packageManager` / `devEngines.packageManager` must name the tool of the lockfile and be an exact
+  version; the installed tool must report that version (and the Yarn generation must match).
+  With an integrity hash (`pnpm@10.0.0+sha512…`) the command runs through `corepack` (not supported for Bun).
+  Corepack runs with strict mode, project spec on, and no auto-pin or download prompt.
+* Environment: `CI=true`, `GIT_TERMINAL_PROMPT=0`; uv gets `UV_PROJECT`, `UV_PROJECT_ENVIRONMENT=<dir>/.venv`,
+  `UV_NO_ACTIVE`; npm and pnpm are pinned to the directory (no global install, `lockfile_dir`, `modules_dir`,
+  per-project virtual store; both `npm_config_` and `pnpm_config_` prefixes for pnpm 11).
+* A missing CLI, an invalid manifest, or `node_modules`/`.venv` that is not a plain directory is a skip, not a failure.
+* The installer must not edit manifests or lockfiles; changed inputs are put back and reported
+  (`; restored modified package-lock.json`).
+* Installer output is never printed: only fixed categories (e.g. `authentication`, `network`) are
+  summarized on failure, because output can contain registry credentials.
+* `--require-tracked` accepts only Git-tracked regular files (no merge conflict, symlink or submodule) as
+  inputs, and uses untracked root lockfiles for conflict detection. Without it every regular file counts.
+* `--timeout D` bounds the install phase: the running installer (with all its children, which run in their
+  own process group) is killed and reported `timed out`, remaining directories are
+  `skipped (setup time budget exhausted)` and `sync` does not apply. SIGINT/SIGTERM stop installers the same way.
+* `-n` prints `<command>: would run` and installs nothing.
+
+Exit status is 1 when an install failed or timed out; `sync` still applies the other links then.
+`--porcelain` prints one line per result for programs: `install<TAB>/abs/dir<TAB>npm ci: succeeded`.
+
+Go, Rust, Python and Node.js adapters stay as described below; `--skip-lang` removes an adapter
+(e.g. `--skip-lang go,rust` where a `go.work` above the repositories or `.cargo/config.toml` inside them is unwanted).
+
+## Workspace members and targets
+
+By default the root is searched. For a workspace of several repositories where only some may be changed:
+
+```
+linkdex sync --root /work \
+  --member /work/app --member /work/sdk --member /work/vendored   # discovery (what can be linked to)
+  --target /work/app --target /work/sdk                           # modification (what may be changed)
+```
+
+* `--member DIR` replaces the search below `--root` by a search below each member (depth counted from
+  the member). State (`.linkdex/`) and `go.work` stay in `--root`. Directory names do not matter.
+* `--target DIR` limits modification: only packages inside a target are linked as consumers, and
+  `install` runs in exactly the target directories (their root lockfile; no search). Packages of
+  members that are not targets are still found and used as link providers, but are never changed.
+* Without `--target`, `install` runs in the members, or, without members, in every discovered package directory;
+  all consumers are linked. `status` and `restore` always act on everything recorded in the state.
 
 ## Directory layouts
 
@@ -125,3 +196,9 @@ Requirements and caveats:
 apply/status/restore, duplicate names, incompatible versions, npm/pnpm/Yarn-classic/Yarn-modern/PnP
 layouts (synthetic `node_modules`, resolved with real `node` when installed), Go (including a real `go build`),
 Rust (config generation) and Python (real `uv` venv; skipped if `uv` or the network is unavailable).
+`internal/install` tests every installer (fake CLIs, Corepack, environment, timeout/cancellation with background
+children, input restoration, Git-tracked inputs). `sync_test.go` covers members/targets, repeated `sync`
+after a reinstall, the time budget and **real** `npm ci`, `pnpm install --frozen-lockfile` and `uv sync --locked`
+runs linking a local provider twice (skipped when the tool or the registry is unavailable; set `LINKDEX_NO_NETWORK=1`
+to skip them). Not tested: Yarn and Bun against real CLIs, Corepack with a real download, Windows
+(`install` uses process groups on Unix; elsewhere only the direct process is stopped).
