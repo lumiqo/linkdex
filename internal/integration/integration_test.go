@@ -389,3 +389,144 @@ func TestNestedPackagesAndDepth(t *testing.T) {
 		t.Fatalf("discovery:\n%s", s)
 	}
 }
+
+// ---------- Python source-path (.pth) mode ----------
+
+func pyVenv(t *testing.T, dir string) (py, purelib string) {
+	t.Helper()
+	p3, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	if b, err := exec.Command(p3, "-m", "venv", dir).CombinedOutput(); err != nil {
+		t.Skipf("cannot create venv: %v\n%s", err, b)
+	}
+	py = filepath.Join(dir, "bin", "python")
+	b, err := exec.Command(py, "-c", "import sysconfig;print(sysconfig.get_paths()['purelib'])").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return py, strings.TrimSpace(string(b))
+}
+
+func pyImport(py, mod string) (string, error) {
+	b, err := exec.Command(py, "-c", "import "+mod+";print("+mod+".VALUE)").CombinedOutput()
+	return strings.TrimSpace(string(b)), err
+}
+
+func TestPythonPathMode(t *testing.T) {
+	root := t.TempDir()
+	proj := func(name, deps string) string {
+		return "[project]\nname = \"" + name + "\"\nversion = \"1.0.0\"\ndependencies = [" + deps + "]\n"
+	}
+	write(t, root, "repos/srclib/pyproject.toml", proj("srclib", ""))
+	write(t, root, "repos/srclib/src/srclib/__init__.py", "VALUE = 'src'\n")
+	write(t, root, "repos/flatlib/pyproject.toml", proj("flatlib", ""))
+	write(t, root, "repos/flatlib/flatlib/__init__.py", "VALUE = 'flat'\n")
+	write(t, root, "repos/app/pyproject.toml", proj("app", `"srclib", "flatlib"`))
+	// the interpreter is outside the consumer: explicit --python
+	py, purelib := pyVenv(t, filepath.Join(t.TempDir(), "ext"))
+	// read-only providers: linkdex must not write there
+	for _, d := range []string{"repos/srclib", "repos/srclib/src", "repos/srclib/src/srclib", "repos/flatlib", "repos/flatlib/flatlib"} {
+		if err := os.Chmod(filepath.Join(root, d), 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(filepath.Join(root, d), 0o755)
+	}
+	t.Setenv("LINKDEX_PYTHON", py)
+	t.Setenv("LINKDEX_PYTHON_MODE", "path")
+	e, out := engine(t, root, false)
+	must(t, e.Apply(), out)
+	if !strings.Contains(out.String(), "applied:") {
+		t.Fatalf("apply:\n%s", out)
+	}
+	for mod, want := range map[string]string{"srclib": "src", "flatlib": "flat"} {
+		if v, err := pyImport(py, mod); err != nil || v != want {
+			t.Fatalf("import %s: %v %s", mod, err, v)
+		}
+	}
+	// idempotent
+	e, out = engine(t, root, false)
+	must(t, e.Apply(), out)
+	if strings.Contains(out.String(), "applied:") || strings.Count(out.String(), "unchanged:") != 2 {
+		t.Fatalf("rerun:\n%s", out)
+	}
+	e, out = engine(t, root, false)
+	must(t, e.Status(), out)
+	if strings.Count(out.String(), "linked ") != 2 {
+		t.Fatalf("status:\n%s", out)
+	}
+	// a regular install of the same name now shadows the source path: drift, not success
+	write(t, purelib, "srclib-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: srclib\nVersion: 1.0\n")
+	e, out = engine(t, root, false)
+	must(t, e.Status(), out)
+	if !strings.Contains(out.String(), "drifted") || !strings.Contains(out.String(), "conflict") {
+		t.Fatalf("conflict not reported:\n%s", out)
+	}
+	os.RemoveAll(filepath.Join(purelib, "srclib-1.0.dist-info"))
+	e, out = engine(t, root, false)
+	must(t, e.Restore(), out)
+	for _, mod := range []string{"srclib", "flatlib"} {
+		if _, err := pyImport(py, mod); err == nil {
+			t.Fatalf("%s importable after restore", mod)
+		}
+	}
+	if m, _ := filepath.Glob(filepath.Join(purelib, "linkdex-*.pth")); len(m) != 0 {
+		t.Fatalf("leftover pth: %v", m)
+	}
+}
+
+func TestPythonPathModeConflicts(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "lib/pyproject.toml", "[project]\nname = \"clashlib\"\nversion = \"1.0.0\"\n")
+	write(t, root, "lib/src/clashlib/__init__.py", "VALUE = 'local'\n")
+	write(t, root, "app/pyproject.toml", "[project]\nname = \"app\"\nversion = \"1.0.0\"\ndependencies = [\"clashlib\"]\n")
+	py, purelib := pyVenv(t, filepath.Join(root, "app", ".venv"))
+	t.Setenv("LINKDEX_PYTHON_MODE", "path") // no --python: consumer .venv is used
+
+	// same-named installed package: refused, nothing written
+	write(t, purelib, "clashlib/__init__.py", "VALUE = 'installed'\n")
+	write(t, purelib, "clashlib-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: clashlib\nVersion: 1.0\n")
+	e, out := engine(t, root, false)
+	if err := e.Apply(); err == nil || !strings.Contains(out.String(), "conflict") {
+		t.Fatalf("expected conflict:\n%s", out)
+	}
+	if m, _ := filepath.Glob(filepath.Join(purelib, "*.pth")); len(m) != 0 {
+		t.Fatalf("pth written despite conflict: %v", m)
+	}
+	if v, _ := pyImport(py, "clashlib"); v != "installed" {
+		t.Fatalf("installed package changed: %q", v)
+	}
+	os.RemoveAll(filepath.Join(purelib, "clashlib"))
+	os.RemoveAll(filepath.Join(purelib, "clashlib-1.0.dist-info"))
+
+	// an unmanaged file with our name is never overwritten or removed
+	pth := filepath.Join(purelib, "linkdex-clashlib.pth")
+	write(t, purelib, "linkdex-clashlib.pth", "/somewhere/else\n")
+	e, out = engine(t, root, false)
+	if err := e.Apply(); err == nil || !strings.Contains(out.String(), "not managed") {
+		t.Fatalf("expected refusal:\n%s", out)
+	}
+	if b, _ := os.ReadFile(pth); string(b) != "/somewhere/else\n" {
+		t.Fatalf("unmanaged file modified: %q", b)
+	}
+	os.Remove(pth)
+
+	e, out = engine(t, root, false)
+	must(t, e.Apply(), out)
+	if v, err := pyImport(py, "clashlib"); err != nil || v != "local" {
+		t.Fatalf("import: %v %s", err, v)
+	}
+	// switching the mode while linked requires an explicit restore
+	t.Setenv("LINKDEX_PYTHON_MODE", "editable")
+	e, out = engine(t, root, false)
+	if err := e.Apply(); err == nil || !strings.Contains(out.String(), "restore") {
+		t.Fatalf("expected mode switch refusal:\n%s", out)
+	}
+	t.Setenv("LINKDEX_PYTHON_MODE", "path")
+	e, out = engine(t, root, false)
+	must(t, e.Restore(), out)
+	if _, err := os.Stat(pth); !os.IsNotExist(err) {
+		t.Fatal("pth not removed")
+	}
+}

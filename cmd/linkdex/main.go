@@ -41,6 +41,8 @@ Options:
                    Default: install in members (or every discovered package),
                    link every consumer
   --skip-lang L    ignore language L: go, rust, python, node (repeatable, or comma list)
+  --python EXE     Python executable to link into (default: <consumer>/.venv)
+  --python-mode M  editable (default: pip install -e) or path (managed .pth file)
   --timeout D      time budget of the install phase, e.g. 2m (default: none)
   --require-tracked  trust only Git-tracked manifests/lockfiles for install
   --porcelain      print install results as "install<TAB>dir<TAB>result"
@@ -69,7 +71,15 @@ func main() {
 	fs.Var(&members, "member", "directory to search (repeatable)")
 	fs.Var(&targets, "target", "directory that may be modified (repeatable)")
 	fs.Var(&skip, "skip-lang", "language to ignore (repeatable)")
+	pyExe := fs.String("python", "", "python executable")
+	pyMode := fs.String("python-mode", "", "editable or path")
 	_ = fs.Parse(os.Args[2:])
+	if *pyExe != "" {
+		os.Setenv(python.EnvPython, *pyExe)
+	}
+	if *pyMode != "" {
+		os.Setenv(python.EnvMode, *pyMode)
+	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected argument %q\n\n%s", fs.Arg(0), usage)
 		os.Exit(2)

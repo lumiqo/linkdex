@@ -135,7 +135,7 @@ planned actions. `apply` is idempotent; re-running it only repairs drift.
 |---|---|---|---|
 | Go | `go.work` with `use` entries | `<root>/go.work` | removes our `use … // linkdex` lines; deletes the file if linkdex created it |
 | Rust | `[patch.crates-io]` / `[patch."<git url>"]` | `<consumer>/.cargo/config.toml` (marker block) | removes the block; deletes the file if linkdex created it |
-| Python | editable install | consumer's `.venv` | uninstalls; reinstalls the previously installed version |
+| Python | editable install (default) or managed `.pth` (source path) | consumer's `.venv` or `--python` interpreter | uninstalls and reinstalls the previous version; or deletes the `.pth` |
 | Node.js | symlink into `node_modules` | `<consumer>/node_modules/<name>` | removes link, moves the original back |
 
 Manifests (`go.mod`, `Cargo.toml`, `pyproject.toml`, `package.json`) and lockfiles are never edited.
@@ -165,6 +165,33 @@ dependencies or entry points need a re-run of `apply` after `uv sync`/`pip insta
 replace the editable install by the registry one — `status` reports this as drifted). *Restore*
 uninstalls the editable package and reinstalls the version that was previously installed (needs index access;
 if it fails the error is shown and the state is kept).
+
+#### Choosing the interpreter and link method
+* `--python EXE` (env `LINKDEX_PYTHON`): Python executable (path, or a name on `PATH`) to link into, e.g. a
+  Blender-bundled Python. Default: `<consumer>/.venv`. Works for both modes; any interpreter whose
+  `sysconfig` purelib directory is writable.
+* `--python-mode editable|path` (env `LINKDEX_PYTHON_MODE`): `editable` (default, as above) or `path`.
+* Changing mode or interpreter of an existing link requires `linkdex restore` first.
+
+#### Source-path mode (`--python-mode path`)
+Writes `<purelib>/linkdex-<name>.pth` (first line `# linkdex managed - do not edit`) containing the
+provider's source directory. Nothing is written to the provider and no pip/uv is run, so read-only providers work.
+* Layout: `<provider>/src` if it exists (src layout), otherwise the provider directory itself (flat layout;
+  only packages with `__init__.py`, plus a single module named like the project, are considered).
+* An existing file of that name not written by linkdex is never overwritten or removed. One file per provider
+  per interpreter: two consumers sharing an interpreter share the file, and restoring one removes it.
+* **Precedence:** a `.pth` path is appended to `sys.path` *after* site-packages. An already installed
+  package or distribution of the same name therefore wins. `apply` checks the interpreter first
+  (distribution metadata and `find_spec` of each top-level name) and refuses with a `conflict:` error,
+  writing nothing; after writing it verifies that the modules resolve into the provider. `status` re-checks
+  this and reports `drifted (… shadowed …)` if an installed package now shadows the source path.
+  Uninstall the conflicting package (or use editable mode) to resolve.
+* **Out of scope:** dependencies are not installed, no distribution metadata is created (so
+  `importlib.metadata`, `pip list` and entry points do not see the provider), and C extensions are not built.
+  Already installed packages (e.g. NumPy) are left untouched. Pure-Python source only.
+* Verified with real interpreters in tests (venvs: src/flat layout, read-only providers, several providers,
+  re-run, conflicts, unmanaged files, restore). The method is generic (nothing Blender-specific); for Blender pass
+  its bundled Python executable to `--python`.
 
 ### Node.js (npm, pnpm, Yarn Classic/Modern with `nodeLinker: node-modules`)
 Replaces `node_modules/<name>` (or `node_modules/@scope/<name>`) of the consumer by a symlink to the
